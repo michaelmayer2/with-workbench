@@ -5,6 +5,7 @@ import string
 import subprocess
 import sys
 import tarfile
+from contextlib import redirect_stderr
 from unittest.mock import MagicMock, patch
 
 import docker
@@ -15,12 +16,19 @@ import main
 # === Version/Tag Mapping ===
 
 
+def test_get_docker_client_uses_long_timeout():
+    with patch("main.docker.from_env") as from_env:
+        main.get_docker_client()
+    from_env.assert_called_once_with(timeout=main.DOCKER_CLIENT_TIMEOUT)
+    assert main.DOCKER_CLIENT_TIMEOUT > 60
+
+
 def test_get_docker_tag_release():
-    assert main.get_docker_tag("release") == (main.IMAGE, "jammy")
+    assert main.get_docker_tag("release") == ("posit/workbench", "latest")
 
 
 def test_get_docker_tag_latest():
-    assert main.get_docker_tag("latest") == (main.IMAGE, "jammy")
+    assert main.get_docker_tag("latest") == ("posit/workbench", "latest")
 
 
 def test_get_docker_tag_preview():
@@ -28,9 +36,18 @@ def test_get_docker_tag_preview():
 
 
 def test_get_docker_tag_specific_version():
-    assert main.get_docker_tag("2026.01.1") == (main.IMAGE, "jammy-2026.01.1")
-    assert main.get_docker_tag("2025.09.0") == (main.IMAGE, "jammy-2025.09.0")
-    assert main.get_docker_tag("2024.01.0") == (main.IMAGE, "jammy-2024.01.0")
+    assert main.get_docker_tag("2026.10.0") == ("posit/workbench", "2026.10.0")
+    assert main.get_docker_tag("2026.01.1") == ("posit/workbench", "2026.01.1")
+    assert main.get_docker_tag("2025.09.0") == ("posit/workbench", "2025.09.0")
+
+
+def test_get_docker_tag_legacy_version():
+    assert main.get_docker_tag("2025.05.1") == ("rstudio/rstudio-workbench", "jammy-2025.05.1")
+    assert main.get_docker_tag("2024.01.0") == ("rstudio/rstudio-workbench", "jammy-2024.01.0")
+
+
+def test_get_docker_tag_unparseable_version():
+    assert main.get_docker_tag("daily") == ("rstudio/rstudio-workbench", "jammy-daily")
 
 
 # === Image Spec Parsing ===
@@ -601,6 +618,91 @@ def test_env_var_without_equals_is_ignored():
         sys.argv = original_argv
 
 
+def test_pull_image_raises_when_stream_reports_error():
+    """A failed pull must raise, not print success.
+
+    The Docker daemon reports mid-pull failures as an ``error`` chunk in the
+    body of the /images/create stream, *not* as an HTTP error status, so
+    ``client.api.pull()`` never raises for them. Swallowing that chunk turns a
+    broken pull into a bogus "Successfully pulled" followed much later by a
+    baffling "No such image" from containers.create().
+    """
+    mock_client = MagicMock()
+    mock_client.api.pull.return_value = iter(
+        [
+            {"id": "abc123", "status": "Pull complete"},
+            {
+                "error": "toomanyrequests: You have reached your pull rate limit",
+                "errorDetail": {
+                    "message": "toomanyrequests: You have reached your pull rate limit"
+                },
+            },
+        ]
+    )
+
+    try:
+        main.pull_image(mock_client, "rstudio/rstudio-workbench", "jammy", quiet=True)
+    except docker.errors.APIError as e:
+        assert "pull rate limit" in str(e)
+    else:
+        raise AssertionError("pull_image() did not raise on a failed pull")
+
+
+def test_pull_image_succeeds_on_clean_stream():
+    """A pull whose stream carries no error chunk still succeeds."""
+    mock_client = MagicMock()
+    mock_client.api.pull.return_value = iter(
+        [
+            {"id": "abc123", "status": "Pull complete"},
+            {"id": "def456", "status": "Already exists"},
+            {"status": "Status: Downloaded newer image for rstudio/rstudio-workbench:jammy"},
+        ]
+    )
+
+    main.pull_image(mock_client, "rstudio/rstudio-workbench", "jammy", quiet=True)
+
+
+def test_ensure_image_surfaces_stream_error_when_no_local_copy():
+    """A failed pull with no cached image reports the registry's reason.
+
+    Regression test for the confusing failure mode: because pull_image() used
+    to swallow the error chunk, ensure_image()'s fallback chain never ran and
+    the operator saw "No such image" instead of why the pull failed.
+    """
+    mock_client = MagicMock()
+    # side_effect, not return_value: ensure_image() retries against the preview
+    # registry, and a single iterator would be exhausted (and so look clean) by
+    # the time the second pull consumes it.
+    mock_client.api.pull.side_effect = lambda *a, **kw: iter(
+        [{"error": "manifest unknown", "errorDetail": {"message": "manifest unknown"}}]
+    )
+    mock_client.images.get.side_effect = docker.errors.ImageNotFound("not cached")
+
+    try:
+        main.ensure_image(
+            mock_client, "rstudio/rstudio-workbench", "jammy", "release", quiet=True
+        )
+    except RuntimeError as e:
+        assert "manifest unknown" in str(e)
+    else:
+        raise AssertionError("ensure_image() did not raise on a failed pull")
+
+
+def test_ensure_image_uses_cached_image_when_pull_stream_errors():
+    """A failed pull falls back to a locally cached image when one exists."""
+    mock_client = MagicMock()
+    mock_client.api.pull.side_effect = lambda *a, **kw: iter(
+        [{"error": "manifest unknown", "errorDetail": {"message": "manifest unknown"}}]
+    )
+    mock_client.images.get.return_value = MagicMock()
+
+    base, tag = main.ensure_image(
+        mock_client, "rstudio/rstudio-workbench", "jammy", "release", quiet=True
+    )
+
+    assert (base, tag) == ("rstudio/rstudio-workbench", "jammy")
+
+
 def test_env_vars_passed_to_container():
     """Test that env vars from -e flags are passed to client.containers.run()."""
     mock_client = MagicMock()
@@ -891,6 +993,60 @@ def test_execute_command_passes_api_key():
     assert container.exec_run.call_args.kwargs["environment"]["WORKBENCH_API_KEY"] == "tok"
 
 
+def test_redact_product_key_from_license_manager_output():
+    line = '{"status":"activated","product-key":"AAAA-BBBB-CCCC","has-key":true}'
+    assert main.redact(line, None) == '{"status":"activated","product-key":"<redacted>","has-key":true}'
+
+
+def test_redact_license_key_anywhere():
+    assert main.redact("activating AAAA-BBBB-CCCC now", "AAAA-BBBB-CCCC") == "activating <redacted> now"
+
+
+def test_container_logs_redacts_license_key():
+    container = MagicMock()
+    container.logs.return_value = b'key AAAA-BBBB-CCCC\n{"product-key":"AAAA-BBBB-CCCC"}'
+    logs = main.container_logs(container, "AAAA-BBBB-CCCC")
+    assert "AAAA-BBBB-CCCC" not in logs
+
+
+def test_stop_container_deactivates_license_before_stopping():
+    container = MagicMock()
+    container.status = "running"
+    container.exec_run.return_value = (0, b"")
+
+    main.stop_container(container)
+
+    container.exec_run.assert_called_once_with(
+        ["/usr/lib/rstudio-server/bin/license-manager", "deactivate"]
+    )
+    calls = [name for name, *_ in container.method_calls]
+    assert calls.index("exec_run") < calls.index("stop")
+
+
+def test_stop_container_skips_deactivation_when_not_running():
+    container = MagicMock()
+    container.status = "exited"
+
+    main.stop_container(container)
+
+    container.exec_run.assert_not_called()
+    container.stop.assert_called_once()
+
+
+def test_stop_container_still_stops_if_deactivation_fails():
+    container = MagicMock()
+    container.status = "running"
+    container.exec_run.return_value = (1, b'{"product-key":"AAAA-BBBB-CCCC"}')
+
+    stderr = io.StringIO()
+    with redirect_stderr(stderr):
+        main.stop_container(container)
+
+    container.stop.assert_called_once()
+    assert "license deactivation failed" in stderr.getvalue()
+    assert "AAAA-BBBB-CCCC" not in stderr.getvalue()
+
+
 if __name__ == "__main__":
     test_parse_args_with_command()
     print("✓ test_parse_args_with_command passed")
@@ -948,6 +1104,9 @@ if __name__ == "__main__":
 
     test_run_workbench_command_empty_command_is_start_only()
     print("✓ test_run_workbench_command_empty_command_is_start_only passed")
+
+    test_get_docker_client_uses_long_timeout()
+    print("✓ test_get_docker_client_uses_long_timeout passed")
 
     test_get_docker_tag_release()
     print("✓ test_get_docker_tag_release passed")
@@ -1074,5 +1233,42 @@ if __name__ == "__main__":
 
     test_execute_command_passes_api_key()
     print("✓ test_execute_command_passes_api_key passed")
+
+
+    test_get_docker_tag_legacy_version()
+    print("✓ test_get_docker_tag_legacy_version passed")
+
+    test_get_docker_tag_unparseable_version()
+    print("✓ test_get_docker_tag_unparseable_version passed")
+
+    test_pull_image_raises_when_stream_reports_error()
+    print("✓ test_pull_image_raises_when_stream_reports_error passed")
+
+    test_pull_image_succeeds_on_clean_stream()
+    print("✓ test_pull_image_succeeds_on_clean_stream passed")
+
+    test_ensure_image_surfaces_stream_error_when_no_local_copy()
+    print("✓ test_ensure_image_surfaces_stream_error_when_no_local_copy passed")
+
+    test_ensure_image_uses_cached_image_when_pull_stream_errors()
+    print("✓ test_ensure_image_uses_cached_image_when_pull_stream_errors passed")
+
+    test_redact_product_key_from_license_manager_output()
+    print("✓ test_redact_product_key_from_license_manager_output passed")
+
+    test_redact_license_key_anywhere()
+    print("✓ test_redact_license_key_anywhere passed")
+
+    test_container_logs_redacts_license_key()
+    print("✓ test_container_logs_redacts_license_key passed")
+
+    test_stop_container_deactivates_license_before_stopping()
+    print("✓ test_stop_container_deactivates_license_before_stopping passed")
+
+    test_stop_container_skips_deactivation_when_not_running()
+    print("✓ test_stop_container_skips_deactivation_when_not_running passed")
+
+    test_stop_container_still_stops_if_deactivation_fails()
+    print("✓ test_stop_container_still_stops_if_deactivation_fails passed")
 
     print("\nAll tests passed!")

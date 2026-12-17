@@ -2,6 +2,7 @@ import argparse
 import base64
 import io
 import os
+import re
 import secrets
 import socket
 import string
@@ -12,8 +13,13 @@ import time
 import docker
 import requests
 
-IMAGE = "rstudio/rstudio-workbench"
+IMAGE = "posit/workbench"
+LEGACY_IMAGE = "rstudio/rstudio-workbench"
 IMAGE_PREVIEW = "rstudio/rstudio-workbench-preview"
+
+# Releases from this version on are published as posit/workbench:<version>; older
+# releases only exist as rstudio/rstudio-workbench:jammy-<version>.
+REGISTRY_CUTOVER = (2025, 9)
 DEFAULT_VERSION = "release"
 DEFAULT_PORT = 8787
 DEFAULT_USER = "testuser"
@@ -32,6 +38,10 @@ audited-jobs=1
 # Historical sessions/jobs (get_historical_session) fail with "Audit DB must be
 # initialized" unless an audit database is configured; SQLite needs no external service.
 AUDIT_DATABASE_CONF = "provider=sqlite\n"
+
+# Seconds the Docker client waits for a daemon reply. docker-py's 60 s default
+# is shorter than container create can take on a busy CI runner.
+DOCKER_CLIENT_TIMEOUT = 300
 
 
 def parse_args():
@@ -118,8 +128,14 @@ def get_docker_tag(version: str) -> tuple[str, str]:
     if version == "preview":
         return (IMAGE_PREVIEW, "jammy-daily")
     if version in ("latest", "release"):
-        return (IMAGE, "jammy")
-    return (IMAGE, f"jammy-{version}")
+        return (IMAGE, "latest")
+    try:
+        year, month = (int(part) for part in version.split(".")[:2])
+    except ValueError:
+        return (LEGACY_IMAGE, f"jammy-{version}")
+    if (year, month) >= REGISTRY_CUTOVER:
+        return (IMAGE, version)
+    return (LEGACY_IMAGE, f"jammy-{version}")
 
 
 def parse_image_spec(image: str) -> tuple[str, str]:
@@ -133,7 +149,7 @@ def parse_image_spec(image: str) -> tuple[str, str]:
 def get_docker_client():
     """Get Docker client, with friendly error if Docker isn't running."""
     try:
-        return docker.from_env()
+        return docker.from_env(timeout=DOCKER_CLIENT_TIMEOUT)
     except docker.errors.DockerException:
         raise RuntimeError(
             "Cannot connect to Docker. Is Docker Desktop running?"
@@ -161,6 +177,17 @@ def pull_image(client, base_image: str, tag: str, quiet: bool) -> None:
 
     layers_done = set()
     for chunk in pull_stream:
+        # The daemon reports a mid-pull failure as an "error" chunk in the body
+        # of the stream, not as an HTTP error status, so client.api.pull() has
+        # already returned successfully by the time the pull breaks. Ignoring
+        # the chunk leaves a half-pulled image behind and reports success, and
+        # the real failure only resurfaces later as an opaque "No such image"
+        # from containers.create(). Raise here, while we still have the reason.
+        if "error" in chunk:
+            detail = chunk.get("errorDetail") or {}
+            raise docker.errors.APIError(
+                f"{image_name}: {detail.get('message') or chunk['error']}"
+            )
         if quiet:
             continue
         layer_id = chunk.get("id")
@@ -194,7 +221,7 @@ def ensure_image(
         return (base_image, tag)
     except Exception as e:
         # Try preview registry as fallback for main workbench images
-        if base_image == IMAGE:
+        if base_image in (IMAGE, LEGACY_IMAGE):
             print(
                 f"Image not found in main registry, trying preview...",
                 file=sys.stderr,
@@ -212,6 +239,48 @@ def ensure_image(
             )
             return (base_image, tag)
         raise RuntimeError(f"Failed to pull image: {e}")
+
+
+# The image logs the license-manager activation result as JSON, including the product key.
+PRODUCT_KEY_PATTERN = re.compile(r'("product-key"\s*:\s*")[^"]*(")')
+
+
+def redact(text: str, license_key: str | None) -> str:
+    """Remove the license key from text before printing it (e.g. container logs in CI)."""
+    text = PRODUCT_KEY_PATTERN.sub(r"\1<redacted>\2", text)
+    if license_key:
+        text = text.replace(license_key, "<redacted>")
+    return text
+
+
+def container_logs(container, license_key: str | None) -> str:
+    """Return container logs with the license key redacted."""
+    return redact(container.logs().decode("utf-8", errors="replace"), license_key)
+
+
+def stop_container(container) -> None:
+    """Deactivate the license, then stop the container.
+
+    The image's startup script deactivates the license in an EXIT trap, but it runs
+    rserver as a foreground child under supervisord, so on `docker stop` the trap
+    typically doesn't run before the container is killed -- leaking a license
+    activation on every run. Deactivating explicitly first avoids that.
+    """
+    container.reload()
+    if container.status == "running":
+        try:
+            exit_code, output = container.exec_run(
+                ["/usr/lib/rstudio-server/bin/license-manager", "deactivate"]
+            )
+            if exit_code != 0:
+                print(
+                    "Warning: license deactivation failed: "
+                    f"{redact(output.decode('utf-8', errors='replace'), None)}",
+                    file=sys.stderr,
+                )
+        except docker.errors.APIError as e:
+            print(f"Warning: license deactivation failed: {e}", file=sys.stderr)
+    container.stop()
 
 
 def generate_password(length: int = 16) -> str:
@@ -463,7 +532,7 @@ def main() -> int:
         client = get_docker_client()
         try:
             container = client.containers.get(container_id)
-            container.stop()
+            stop_container(container)
             print(f"Stopped container {container_id}", file=sys.stderr)
             return 0
         except docker.errors.NotFound:
@@ -526,7 +595,7 @@ def main() -> int:
     container.start()
 
     server_url = f"http://localhost:{host_port}"
-    stop_container = True  # Default to stopping; start-only mode will set to False
+    should_stop = True  # Default to stopping; start-only mode will set to False
 
     try:
         print(
@@ -534,7 +603,7 @@ def main() -> int:
         )
         if not wait_for_workbench(host_port, timeout=120.0):
             print("\nContainer logs:", file=sys.stderr)
-            print(container.logs().decode("utf-8", errors="replace"), file=sys.stderr)
+            print(container_logs(container, license_key), file=sys.stderr)
             raise RuntimeError("Workbench did not start within 120 seconds")
 
         # Create test user
@@ -548,7 +617,7 @@ def main() -> int:
             print(f"Running Posit Workbench {version}", file=sys.stderr)
 
         # Execute user command or enter start-only mode
-        exit_code, stop_container = run_workbench_command(
+        exit_code, should_stop = run_workbench_command(
             container,
             args.command,
             args.user,
@@ -557,7 +626,7 @@ def main() -> int:
             api_key,
         )
 
-        if not stop_container:
+        if not should_stop:
             # Start-only mode: output credentials
             print(f"WORKBENCH_URL={server_url}")
             print(f"WORKBENCH_USER={args.user}")
@@ -577,8 +646,8 @@ def main() -> int:
 
         return exit_code
     finally:
-        if stop_container:
-            container.stop()
+        if should_stop:
+            stop_container(container)
 
 
 if __name__ == "__main__":
